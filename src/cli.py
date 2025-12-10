@@ -64,6 +64,10 @@ Examples:
     # Context and processing
     parser.add_argument('--left-context-file', default='', 
                        help='File with left context to prepend (optional)')
+    parser.add_argument('--use-preceding-context', action='store_true',
+                       help='Use preceding sentence as left context for each sentence')
+    parser.add_argument('--max-left-context-words', type=int, default=0,
+                       help='Maximum words in left context (0 = no limit, default: 0)')
     parser.add_argument('--max-sentence-words', type=int, default=0,
                        help='Split sentences longer than this many words (0 disables, default)')
     
@@ -116,7 +120,7 @@ Examples:
     if layers is not None and len(layers) > 1:
         parts.append(f'{len(layers)}layers')
     
-    if args.left_context_file:
+    if args.left_context_file or args.use_preceding_context:
         parts.append('ctx')
     
     # Determine file extension
@@ -149,6 +153,8 @@ Examples:
         model_name=args.model,
         format_type=args.format,
         left_context_file=args.left_context_file,
+        use_preceding_context=args.use_preceding_context,
+        max_left_context_words=args.max_left_context_words,
         layers=layers,
         pooling_strategy=args.pooling,
         embedding_level=args.level,

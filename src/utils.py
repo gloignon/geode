@@ -75,6 +75,19 @@ def split_sentence_by_words(sentence: str, max_words: int) -> List[str]:
     return chunks if chunks else [sentence]
 
 
+def serialize_embedding(embedding: np.ndarray) -> str:
+    """
+    Serialize an embedding vector to a space-separated string.
+    
+    Args:
+        embedding: NumPy array of embedding values
+    
+    Returns:
+        Space-separated string of float values
+    """
+    return ' '.join(map(str, embedding.tolist()))
+
+
 def read_left_context(path: str) -> str:
     """Read left context from file, strip whitespace."""
     if not os.path.exists(path):
@@ -336,20 +349,23 @@ class IncrementalWriter:
         # Define columns based on embedding level
         if self.embedding_level == 'token':
             columns = ['doc_id', 'sentence_id', 'token_index', 'token', 'token_decoded', 
-                      'is_special', 'embedding_dim']
+                      'is_special', 'embedding']
         elif self.embedding_level == 'sentence':
-            columns = ['doc_id', 'sentence_id', 'embedding_dim']
+            columns = ['doc_id', 'sentence_id', 'embedding']
         else:  # both
             columns = ['doc_id', 'sentence_id', 'token_index', 'token', 'token_decoded', 
-                      'is_special', 'token_embedding_dim', 'sentence_embedding_dim']
+                      'is_special', 'token_embedding', 'sentence_embedding']
         
         if self.layers is not None:
             # Add layer-specific columns
             self.columns = []
             for col in columns:
-                if 'embedding_dim' in col:
+                if col == 'embedding':
                     for layer_idx in self.layers:
-                        self.columns.append(col.replace('embedding_dim', f'layer{layer_idx}_embedding_dim'))
+                        self.columns.append(f'layer{layer_idx}_embedding')
+                elif col in ['token_embedding', 'sentence_embedding']:
+                    for layer_idx in self.layers:
+                        self.columns.append(f'layer{layer_idx}_{col}')
                 else:
                     self.columns.append(col)
         else:
@@ -451,15 +467,21 @@ def process_sentences_for_embeddings(
     writer: Optional[IncrementalWriter] = None,
     flush_by_doc: bool = False,
     skip_doc_ids: Optional[set] = None,
-    output_format: str = 'tsv'
+    output_format: str = 'tsv',
+    left_contexts: Optional[List[str]] = None
 ) -> List[dict]:
     """
     Extract embeddings from sentences using a transformer model.
+    Supports per-sentence left context via left_contexts.
+    
+    By default, uses sentence-transformers for sentence-level embeddings
+    if the model is recognized as a sentence-transformers model.
     
     Args:
         sentences: List of input sentences
         model_name: HuggingFace model name or path
-        left_context: Optional left context to prepend
+        left_context: Optional left context to prepend (if left_contexts is None)
+        left_contexts: Optional list of left contexts (one per sentence)
         doc_ids: Document IDs for each sentence
         sentence_ids: Sentence IDs for each sentence
         progress: Show progress bar
@@ -471,11 +493,17 @@ def process_sentences_for_embeddings(
         flush_by_doc: Flush buffer after each document
         skip_doc_ids: Set of doc_ids to skip (for resume)
         output_format: Output format ('tsv', 'parquet', 'npz')
-    
     Returns:
         List of result dictionaries (if writer is None)
     """
-    from extract_embeddings import extract_embeddings_from_model, extract_embeddings_by_layers
+    from extract_embeddings import (
+        extract_embeddings_from_model, 
+        extract_embeddings_by_layers,
+        is_sentence_transformer_model,
+        load_sentence_transformer,
+        extract_sentence_embedding_sbert_single,
+        SENTENCE_TRANSFORMERS_AVAILABLE
+    )
     
     logger = logger or logging.getLogger("geode")
     
@@ -487,20 +515,43 @@ def process_sentences_for_embeddings(
     if len(doc_ids) != len(sentences) or len(sentence_ids) != len(sentences):
         raise ValueError("doc_ids and sentence_ids must match length of sentences")
     
+    # Determine if we should use sentence-transformers
+    use_sbert = (
+        SENTENCE_TRANSFORMERS_AVAILABLE and 
+        is_sentence_transformer_model(model_name) and
+        embedding_level == 'sentence' and
+        layers is None  # sentence-transformers doesn't support layer extraction
+    )
+    
     print(f"Loading model: {model_name}")
-    try:
-        tokenizer = AutoTokenizer.from_pretrained(model_name)
-        model = AutoModel.from_pretrained(model_name)
-    except Exception as e:
-        raise ValueError(
-            f"Failed to load model '{model_name}'. "
-            f"Please check that the model exists on HuggingFace Hub or provide a valid local path. "
-            f"Error: {type(e).__name__}: {str(e)}"
-        )
+    if use_sbert:
+        print("Using sentence-transformers for optimized sentence embeddings")
+        try:
+            sbert_model = load_sentence_transformer(model_name)
+        except Exception as e:
+            raise ValueError(
+                f"Failed to load sentence-transformers model '{model_name}'. "
+                f"Error: {type(e).__name__}: {str(e)}"
+            )
+        tokenizer = None
+        model = None
+    else:
+        # Use regular transformers
+        if use_sbert == False and is_sentence_transformer_model(model_name):
+            print("Note: sentence-transformers not available or not applicable, using regular transformers")
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(model_name)
+            model = AutoModel.from_pretrained(model_name)
+            model.eval()
+        except Exception as e:
+            raise ValueError(
+                f"Failed to load model '{model_name}'. "
+                f"Please check that the model exists on HuggingFace Hub or provide a valid local path. "
+                f"Error: {type(e).__name__}: {str(e)}"
+            )
+        sbert_model = None
     
-    model.eval()
-    
-    context_ids = tokenizer(left_context, add_special_tokens=False)["input_ids"] if left_context else []
+    context_ids = tokenizer(left_context, add_special_tokens=False)["input_ids"] if (left_context and tokenizer) else []
     
     results: List[dict] = [] if writer is None else None
     current_doc = None
@@ -540,7 +591,49 @@ def process_sentences_for_embeddings(
             logger.info(f"Processing doc_id={doc_id} sentence_id={sent_id}")
         
         try:
-            if layers is not None:
+            if use_sbert:
+                # Use sentence-transformers for efficient sentence embeddings
+                # Optionally prepend context
+                text_to_encode = sentence
+                if left_contexts and left_contexts[sentences.index(sentence)] if sentence in sentences else left_context:
+                    # Get per-sentence context if available
+                    idx = sentences.index(sentence)
+                    ctx = left_contexts[idx] if left_contexts and idx < len(left_contexts) else left_context
+                    if ctx:
+                        text_to_encode = ctx + " " + sentence
+                elif left_context:
+                    text_to_encode = left_context + " " + sentence
+                
+                embedding = extract_sentence_embedding_sbert_single(
+                    text_to_encode,
+                    sbert_model,
+                    normalize_embeddings=False
+                )
+                
+                # Store results
+                if output_format == 'npz':
+                    meta = {
+                        'doc_id': doc_id,
+                        'sentence_id': sent_id,
+                        'level': 'sentence',
+                        'type': 'sentence',
+                        'model_type': 'sentence-transformers'
+                    }
+                    embeddings_buffer.append(embedding)
+                    metadata_buffer.append(meta)
+                else:
+                    # TSV/Parquet format - include actual embedding values
+                    row = {
+                        'doc_id': doc_id,
+                        'sentence_id': sent_id,
+                        'embedding': serialize_embedding(embedding)
+                    }
+                    if writer:
+                        doc_buffer.append(row)
+                    else:
+                        results.append(row)
+            
+            elif layers is not None:
                 # Extract from multiple layers
                 layer_results = extract_embeddings_by_layers(
                     sentence=sentence,
@@ -608,20 +701,20 @@ def process_sentences_for_embeddings(
                         embeddings_buffer.append(result.sentence_embedding)
                         metadata_buffer.append({**meta, 'type': 'sentence'})
                 else:
-                    # Format for TSV/Parquet
+                    # Format for TSV/Parquet with actual embeddings
                     if embedding_level == 'sentence':
                         row = {
                             'doc_id': doc_id,
                             'sentence_id': sent_id,
-                            'embedding_dim': result.sentence_embedding.shape[0]
+                            'embedding': serialize_embedding(result.sentence_embedding)
                         }
                         if writer:
                             doc_buffer.append(row)
                         else:
                             results.append(row)
                     elif embedding_level == 'token':
-                        for idx, (raw_tok, dec_tok, is_sp) in enumerate(
-                            zip(result.raw_tokens, result.decoded_tokens, result.is_special_flags), 1
+                        for idx, (raw_tok, dec_tok, is_sp, tok_emb) in enumerate(
+                            zip(result.raw_tokens, result.decoded_tokens, result.is_special_flags, result.token_embeddings), 1
                         ):
                             row = {
                                 'doc_id': doc_id,
@@ -630,15 +723,15 @@ def process_sentences_for_embeddings(
                                 'token': raw_tok,
                                 'token_decoded': dec_tok,
                                 'is_special': is_sp,
-                                'embedding_dim': result.token_embeddings.shape[1]
+                                'embedding': serialize_embedding(tok_emb)
                             }
                             if writer:
                                 doc_buffer.append(row)
                             else:
                                 results.append(row)
                     else:  # both
-                        for idx, (raw_tok, dec_tok, is_sp) in enumerate(
-                            zip(result.raw_tokens, result.decoded_tokens, result.is_special_flags), 1
+                        for idx, (raw_tok, dec_tok, is_sp, tok_emb) in enumerate(
+                            zip(result.raw_tokens, result.decoded_tokens, result.is_special_flags, result.token_embeddings), 1
                         ):
                             row = {
                                 'doc_id': doc_id,
@@ -647,8 +740,8 @@ def process_sentences_for_embeddings(
                                 'token': raw_tok,
                                 'token_decoded': dec_tok,
                                 'is_special': is_sp,
-                                'token_embedding_dim': result.token_embeddings.shape[1],
-                                'sentence_embedding_dim': result.sentence_embedding.shape[0]
+                                'token_embedding': serialize_embedding(tok_emb),
+                                'sentence_embedding': serialize_embedding(result.sentence_embedding)
                             }
                             if writer:
                                 doc_buffer.append(row)
@@ -674,6 +767,8 @@ def process_from_file(
     model_name: str,
     format_type: str,
     left_context_file: str = '',
+    use_preceding_context: bool = False,
+    max_left_context_words: int = 0,
     layers: Optional[List[int]] = None,
     pooling_strategy: str = "mean",
     embedding_level: str = "both",
@@ -681,10 +776,10 @@ def process_from_file(
     log_file: str = '',
     max_sentence_words: int = 0,
     resume: bool = False
-):
+    ):
     """
     Process input TSV file and extract embeddings to output file.
-    
+    Supports using preceding sentence as left context, with truncation.
     This function handles I/O for CLI usage.
     """
     try:
@@ -728,7 +823,24 @@ def process_from_file(
         doc_ids = [item[0] for item in data]
         sentence_ids = [item[1] for item in data]
         sentences = [item[2] for item in data]
-        
+
+        left_contexts = None
+        if use_preceding_context:
+            left_contexts = []
+            prev_sentence = ""
+            prev_doc_id = None
+            for i, (doc_id, sent_id, sentence) in enumerate(data):
+                if i == 0 or doc_id != prev_doc_id:
+                    left_contexts.append("")
+                else:
+                    context = prev_sentence.strip()
+                    if max_left_context_words > 0:
+                        words = context.split()
+                        context = " ".join(words[-max_left_context_words:])
+                    left_contexts.append(context)
+                prev_sentence = sentence
+                prev_doc_id = doc_id
+
         # Handle resume
         completed_docs = set()
         existing_rows = 0
@@ -758,22 +870,41 @@ def process_from_file(
             writer = None
         
         # Process sentences
-        results = process_sentences_for_embeddings(
-            sentences=sentences,
-            model_name=model_name,
-            left_context=left_context,
-            doc_ids=doc_ids,
-            sentence_ids=sentence_ids,
-            progress=True,
-            layers=layers,
-            pooling_strategy=pooling_strategy,
-            embedding_level=embedding_level,
-            logger=logger,
-            writer=writer,
-            flush_by_doc=True,
-            skip_doc_ids=completed_docs if completed_docs else None,
-            output_format=output_format
-        )
+        if use_preceding_context:
+            results = process_sentences_for_embeddings(
+                sentences=sentences,
+                model_name=model_name,
+                left_context=None,
+                doc_ids=doc_ids,
+                sentence_ids=sentence_ids,
+                progress=True,
+                layers=layers,
+                pooling_strategy=pooling_strategy,
+                embedding_level=embedding_level,
+                logger=logger,
+                writer=writer,
+                flush_by_doc=True,
+                skip_doc_ids=completed_docs if completed_docs else None,
+                output_format=output_format,
+                left_contexts=left_contexts
+            )
+        else:
+            results = process_sentences_for_embeddings(
+                sentences=sentences,
+                model_name=model_name,
+                left_context=left_context,
+                doc_ids=doc_ids,
+                sentence_ids=sentence_ids,
+                progress=True,
+                layers=layers,
+                pooling_strategy=pooling_strategy,
+                embedding_level=embedding_level,
+                logger=logger,
+                writer=writer,
+                flush_by_doc=True,
+                skip_doc_ids=completed_docs if completed_docs else None,
+                output_format=output_format
+            )
         
         if writer:
             writer.close()

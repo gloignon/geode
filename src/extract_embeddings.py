@@ -6,14 +6,24 @@ Extract token-level and sentence-level embeddings from transformer models.
 
 Supports both encoder-only (BERT-like) and decoder-only (GPT-like) models.
 Extracts embeddings from specified layers or the last layer by default.
+
+For sentence-level embeddings, sentence-transformers is the preferred method
+as it provides models specifically optimized for semantic similarity.
 """
 
 import math
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Union
 from dataclasses import dataclass
 import torch
 import numpy as np
 from transformers import AutoTokenizer, AutoModel
+
+try:
+    from sentence_transformers import SentenceTransformer
+    SENTENCE_TRANSFORMERS_AVAILABLE = True
+except ImportError:
+    SENTENCE_TRANSFORMERS_AVAILABLE = False
+    SentenceTransformer = None
 
 
 @dataclass
@@ -25,6 +35,7 @@ class EmbeddingResult:
     token_embeddings: np.ndarray       # Shape: (num_tokens, hidden_dim)
     sentence_embedding: np.ndarray     # Shape: (hidden_dim,)
     layer_idx: Optional[int] = None    # Layer index if extracting from specific layer
+    model_type: str = "transformers"   # "transformers" or "sentence-transformers"
 
 
 def extract_embeddings_from_model(
@@ -268,3 +279,103 @@ def load_embeddings_numpy(input_file: str) -> Tuple[List[np.ndarray], Optional[L
         metadata = [json.loads(m) for m in data["metadata"]]
     
     return embeddings, metadata
+
+
+def extract_sentence_embeddings_sbert(
+    sentences: List[str],
+    model: Any,  # SentenceTransformer
+    batch_size: int = 32,
+    show_progress_bar: bool = True,
+    normalize_embeddings: bool = False
+) -> np.ndarray:
+    """
+    Extract sentence embeddings using sentence-transformers.
+    
+    This is the preferred method for sentence-level embeddings as it uses
+    models specifically trained for semantic similarity tasks.
+    
+    Args:
+        sentences: List of sentences to encode
+        model: SentenceTransformer model
+        batch_size: Batch size for encoding
+        show_progress_bar: Whether to show progress bar
+        normalize_embeddings: Whether to normalize embeddings to unit length
+    
+    Returns:
+        Array of sentence embeddings (num_sentences, embedding_dim)
+    """
+    embeddings = model.encode(
+        sentences,
+        batch_size=batch_size,
+        show_progress_bar=show_progress_bar,
+        normalize_embeddings=normalize_embeddings,
+        convert_to_numpy=True
+    )
+    return embeddings
+
+
+def extract_sentence_embedding_sbert_single(
+    sentence: str,
+    model: Any,  # SentenceTransformer
+    normalize_embeddings: bool = False
+) -> np.ndarray:
+    """
+    Extract a single sentence embedding using sentence-transformers.
+    
+    Args:
+        sentence: Input sentence
+        model: SentenceTransformer model
+        normalize_embeddings: Whether to normalize embedding to unit length
+    
+    Returns:
+        Sentence embedding vector (embedding_dim,)
+    """
+    embedding = model.encode(
+        sentence,
+        show_progress_bar=False,
+        normalize_embeddings=normalize_embeddings,
+        convert_to_numpy=True
+    )
+    return embedding
+
+
+def load_sentence_transformer(model_name: str) -> Any:  # Returns SentenceTransformer
+    """
+    Load a sentence-transformers model.
+    
+    Args:
+        model_name: Model name or path (e.g., 'sentence-transformers/all-MiniLM-L6-v2')
+    
+    Returns:
+        Loaded SentenceTransformer model
+    """
+    if not SENTENCE_TRANSFORMERS_AVAILABLE:
+        raise ImportError(
+            "sentence-transformers is not installed. "
+            "Install it with: pip install sentence-transformers"
+        )
+    
+    return SentenceTransformer(model_name)
+
+
+def is_sentence_transformer_model(model_name: str) -> bool:
+    """
+    Check if a model name refers to a sentence-transformers model.
+    
+    Args:
+        model_name: Model name or path
+    
+    Returns:
+        True if it's a sentence-transformers model
+    """
+    # Common sentence-transformers prefixes and model names
+    st_indicators = [
+        'sentence-transformers/',
+        'all-MiniLM',
+        'all-mpnet',
+        'multi-qa',
+        'paraphrase-',
+        'msmarco',
+        'LaBSE'
+    ]
+    return any(indicator in model_name for indicator in st_indicators)

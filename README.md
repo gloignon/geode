@@ -4,15 +4,18 @@ A Python toolkit for extracting and analyzing contextual embeddings from transfo
 
 ## Overview
 
-GEODE extracts token-level and sentence-level embeddings from text corpora using HuggingFace transformer models. It supports:
+GEODE extracts token-level and sentence-level embeddings from text corpora using HuggingFace transformer models. **For sentence-level embeddings, it automatically uses sentence-transformers when available**, providing models optimized for semantic similarity and downstream tasks.
 
+Key features:
+
+- **Sentence-transformers integration**: Automatic use of optimized sentence embedding models for better semantic representations
 - **Multiple embedding levels**: Extract token embeddings, sentence embeddings, or both
 - **Layer-specific extraction**: Extract embeddings from specific layers or all layers
 - **Flexible pooling strategies**: Mean, CLS, max, first, last token pooling for sentence embeddings
 - **Multiple output formats**: TSV, Parquet, or NumPy archives (NPZ)
 - **Resume capability**: Continue interrupted extraction jobs
 - **Batch processing**: Efficient processing with progress tracking
-- **Context support**: Optionally prepend left context for better contextual embeddings
+- **Context support**: Use preceding sentences or custom left context for better contextual embeddings
 
 ## Installation
 
@@ -30,28 +33,35 @@ pip install -r requirements.txt
 - Python 3.8+
 - PyTorch 2.0+
 - Transformers 4.30+
+- sentence-transformers 2.2.2+ (automatically installed)
 - See `requirements.txt` for full list
 
 ## Quick Start
 
 ### Basic Usage
 
-Extract sentence embeddings from a corpus:
+Extract sentence embeddings using sentence-transformers (recommended):
 
 ```bash
-python src/cli.py --input_file data.tsv --model bert-base-uncased --level sentence
+python src/cli.py --input-file data.tsv --model sentence-transformers/all-MiniLM-L6-v2 --level sentence
 ```
 
-Extract token embeddings:
+Extract multilingual sentence embeddings:
 
 ```bash
-python src/cli.py --input_file data.tsv --model bert-base-uncased --level token
+python src/cli.py --input-file data.tsv --model sentence-transformers/LaBSE --level sentence
+```
+
+Extract token embeddings (uses regular transformers):
+
+```bash
+python src/cli.py --input-file data.tsv --model bert-base-uncased --level token
 ```
 
 Extract both token and sentence embeddings:
 
 ```bash
-python src/cli.py --input_file data.tsv --model bert-base-uncased --level both
+python src/cli.py --input-file data.tsv --model bert-base-uncased --level both
 ```
 
 ### Advanced Usage
@@ -135,43 +145,92 @@ python src/segment_sentences.py --in corpus.tsv --out sentences.tsv --merge-colo
 ## CLI Options
 
 ### Required Arguments
-- `--input_file`: Input TSV file path
-- `--model`: HuggingFace model name (e.g., "bert-base-uncased", "roberta-base", "gpt2")
+- `--input-file`: Input TSV file path
+- `--model`: Model name (e.g., "sentence-transformers/all-MiniLM-L6-v2", "bert-base-uncased", "roberta-base")
+  - Sentence-transformers models are automatically used for sentence-level embeddings when available
 
 ### Input/Output Options
 - `--format`: Input format, "documents" or "sentences" (default: sentences)
-- `--output_file`: Output file path (default: auto-generated)
-- `--output_format`: Output format, "tsv", "parquet", or "npz" (default: tsv)
+- `--output-file`: Output file path (default: auto-generated)
+- `--output-format`: Output format, "tsv", "parquet", or "npz" (default: tsv)
 
 ### Embedding Configuration
 - `--level`: What to extract: "token", "sentence", or "both" (default: both)
 - `--pooling`: Pooling strategy for sentence embeddings: "mean", "cls", "max", "first", "last" (default: mean)
 - `--layers`: Layer indices to extract from (e.g., `0 6 12`) or "all" (default: last layer only)
 
-### Processing Options
-- `--left_context_file`: File with left context to prepend (optional)
-- `--max_sentence_words`: Split sentences longer than N words (default: 0, disabled)
-- `--log_file`: Custom log file path (default: auto-generated)
+### Context Options
+- `--left-context-file`: File with left context to prepend (optional)
+- `--use-preceding-context`: Use preceding sentence as left context for each sentence
+- `--max-left-context-words`: If using preceding context, limit to last N words (default: 0, no limit)
+- `--max-sentence-words`: Split sentences longer than N words (default: 0, disabled)
+
+### Other Options
+- `--log-file`: Custom log file path (default: auto-generated)
 - `--resume`: Resume from existing output file
+
+## Recommended Models
+
+### For Sentence Embeddings
+
+**English:**
+- `sentence-transformers/all-MiniLM-L6-v2` - Fast, lightweight (80M params)
+- `sentence-transformers/all-mpnet-base-v2` - High quality (110M params)
+
+**Multilingual:**
+- `sentence-transformers/LaBSE` - Language-agnostic BERT sentence embeddings
+- `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` - 50+ languages
+
+**Domain-Specific:**
+- `sentence-transformers/msmarco-distilbert-base-v4` - Optimized for search/retrieval
+
+### For Token Embeddings
+- `bert-base-uncased` - English, general purpose
+- `roberta-base` - English, improved BERT
+- `camembert-base` - French
+- `xlm-roberta-base` - Multilingual
 
 ## Examples
 
-### Example 1: BERT Sentence Embeddings
+### Example 1: Sentence Embeddings with Sentence-Transformers
 
-Extract sentence embeddings using BERT's CLS token:
+Extract high-quality sentence embeddings (recommended):
 
 ```bash
 python src/cli.py \
-    --input_file my_corpus.tsv \
-    --model bert-base-uncased \
+    --input-file my_corpus.tsv \
+    --model sentence-transformers/all-MiniLM-L6-v2 \
     --level sentence \
-    --pooling cls \
-    --output_format npz
+    --output-format npz
 ```
 
-### Example 2: Multi-layer GPT-2 Token Embeddings
+### Example 2: Multilingual Sentence Embeddings
 
-Extract token embeddings from multiple layers of GPT-2:
+Extract embeddings for French or multilingual text:
+
+```bash
+python src/cli.py \
+    --input-file french_corpus.tsv \
+    --model sentence-transformers/LaBSE \
+    --level sentence
+```
+
+### Example 3: Sentence Embeddings with Preceding Context
+
+Extract sentence embeddings with preceding sentence as context:
+
+```bash
+python src/cli.py \
+    --input-file corpus.tsv \
+    --model sentence-transformers/all-MiniLM-L6-v2 \
+    --level sentence \
+    --use-preceding-context \
+    --max-left-context-words 50
+```
+
+### Example 4: Multi-layer Token Embeddings
+
+Extract token embeddings from multiple layers of BERT:
 
 ```bash
 python src/cli.py \
