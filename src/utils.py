@@ -351,7 +351,7 @@ class IncrementalWriter:
             columns = ['doc_id', 'sentence_id', 'token_index', 'token', 'token_decoded', 
                       'is_special', 'embedding']
         elif self.embedding_level == 'sentence':
-            columns = ['doc_id', 'sentence_id', 'embedding']
+            columns = ['doc_id', 'sentence_id', 'context_sentence_id', 'embedding']
         else:  # both
             columns = ['doc_id', 'sentence_id', 'token_index', 'token', 'token_decoded', 
                       'is_special', 'token_embedding', 'sentence_embedding']
@@ -459,6 +459,7 @@ def process_sentences_for_embeddings(
     left_context: str = '',
     doc_ids: List[str] = None,
     sentence_ids: List[str] = None,
+    context_sentence_ids: List[str] = None,
     progress: bool = True,
     layers: Optional[List[int]] = None,
     pooling_strategy: str = "mean",
@@ -573,10 +574,17 @@ def process_sentences_for_embeddings(
                 doc_buffer = []
 
     iterator = zip(doc_ids, sentence_ids, sentences)
+    if context_sentence_ids:
+        iterator = zip(doc_ids, sentence_ids, context_sentence_ids, sentences)
     if progress:
         iterator = tqdm(iterator, total=len(sentences), desc="Extracting embeddings")
     
-    for doc_id, sent_id, sentence in iterator:
+    for item in iterator:
+        if context_sentence_ids:
+            doc_id, sent_id, context_sent_id, sentence = item
+        else:
+            doc_id, sent_id, sentence = item
+            context_sent_id = None
         if skip_doc_ids and doc_id in skip_doc_ids:
             continue
         
@@ -626,6 +634,7 @@ def process_sentences_for_embeddings(
                     row = {
                         'doc_id': doc_id,
                         'sentence_id': sent_id,
+                        'context_sentence_id': context_sent_id if context_sent_id is not None else '',
                         'embedding': serialize_embedding(embedding)
                     }
                     if writer:
@@ -706,6 +715,7 @@ def process_sentences_for_embeddings(
                         row = {
                             'doc_id': doc_id,
                             'sentence_id': sent_id,
+                            'context_sentence_id': context_sent_id if context_sent_id is not None else '',
                             'embedding': serialize_embedding(result.sentence_embedding)
                         }
                         if writer:
@@ -825,20 +835,26 @@ def process_from_file(
         sentences = [item[2] for item in data]
 
         left_contexts = None
+        context_sentence_ids = None
         if use_preceding_context:
             left_contexts = []
+            context_sentence_ids = []
             prev_sentence = ""
+            prev_sent_id = None
             prev_doc_id = None
             for i, (doc_id, sent_id, sentence) in enumerate(data):
                 if i == 0 or doc_id != prev_doc_id:
                     left_contexts.append("")
+                    context_sentence_ids.append(None)
                 else:
                     context = prev_sentence.strip()
                     if max_left_context_words > 0:
                         words = context.split()
                         context = " ".join(words[-max_left_context_words:])
                     left_contexts.append(context)
+                    context_sentence_ids.append(prev_sent_id)
                 prev_sentence = sentence
+                prev_sent_id = sent_id
                 prev_doc_id = doc_id
 
         # Handle resume
@@ -877,6 +893,7 @@ def process_from_file(
                 left_context=None,
                 doc_ids=doc_ids,
                 sentence_ids=sentence_ids,
+                context_sentence_ids=context_sentence_ids,
                 progress=True,
                 layers=layers,
                 pooling_strategy=pooling_strategy,
